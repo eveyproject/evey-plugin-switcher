@@ -1,0 +1,15 @@
+name: switcher
+display_name: Switcher
+kind: plugin
+version: 1.0.0
+# TO SET AT RELEASE: the first Evey release with several LAN sources per
+# plugin and the per-source watch history import (unreleased when this was
+# written; 0.1.17 is the last tag).
+min_evey_version: "0.1.18"
+description: "Moving to Evey from a Jellyfin or Plex server? Switcher brings what your people watched over: films and episodes seen, where each one stopped, how many times and when, plus favorites, likes and playlists, and each user's picture, language settings, parental limit and library access for the administrator to copy if they want. Grant it one or several servers, map each of their users to the Evey profile you pick, and Evey finds the matching media itself. The plugin only talks to the servers the administrator grants it, and never sees their addresses or keys."
+author: Evey project
+language: nodejs
+entrypoint: node main.js
+permissions:
+  - network.lan
+  - history.import

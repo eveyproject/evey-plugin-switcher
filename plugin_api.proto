@@ -1,0 +1,541 @@
+syntax = "proto3";
+
+package plugin.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/eveyproject/evey/gen/plugin/v1;pluginv1";
+
+// Host -> Plugin communication
+service PluginService {
+  rpc Initialize(InitRequest) returns (InitResponse);
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+  rpc OnEvent(EventNotification) returns (EventResponse);
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+}
+
+// Plugin -> Host communication
+service HostService {
+  // Media
+  rpc GetMediaItem(GetMediaItemRequest) returns (MediaItem);
+  rpc ListMediaItems(ListMediaItemsRequest) returns (ListMediaItemsResponse);
+  rpc SearchMedia(SearchMediaRequest) returns (SearchMediaResponse);
+  rpc GetMediaStreams(GetMediaStreamsRequest) returns (GetMediaStreamsResponse);
+  rpc GetChapters(GetChaptersRequest) returns (GetChaptersResponse);
+  rpc GetSubtitles(GetSubtitlesRequest) returns (GetSubtitlesResponse);
+
+  // Metadata
+  rpc UpdateMetadata(UpdateMetadataRequest) returns (UpdateMetadataResponse);
+
+  // User
+  rpc GetUserPreferences(GetUserPreferencesRequest) returns (GetUserPreferencesResponse);
+
+  // Notifications
+  rpc SendNotification(SendNotificationRequest) returns (SendNotificationResponse);
+
+  // Events
+  rpc EmitEvent(EmitEventRequest) returns (EmitEventResponse);
+
+  // Logging
+  rpc Log(LogRequest) returns (LogResponse);
+
+  // Config (admin-configured settings, read-mostly by the plugin)
+  rpc GetConfig(GetConfigRequest) returns (GetConfigResponse);
+  rpc SetConfig(SetConfigRequest) returns (SetConfigResponse);
+
+  // Data store - the plugin's own persistent key/value namespace (plugin-global
+  // scope). Rows live in plugin_data and are wiped when the plugin is
+  // uninstalled. No special permission required: a plugin owns its own data.
+  rpc GetData(GetDataRequest) returns (GetDataResponse);
+  rpc SetData(SetDataRequest) returns (SetDataResponse);
+  rpc DeleteData(DeleteDataRequest) returns (DeleteDataResponse);
+  rpc ListDataKeys(ListDataKeysRequest) returns (ListDataKeysResponse);
+
+  // Network - brokered outbound HTTP(S) fetch. Plugins have no direct network
+  // access (the sandbox unshares the net namespace); all egress is mediated
+  // here so the host can enforce the plugin's external_fetch allow-list AND an
+  // SSRF-safe dialer (rejects private/reserved IPs after DNS resolution).
+  // Requires the "network" permission.
+  rpc Fetch(FetchRequest) returns (FetchResponse);
+
+  // Network - one server of the administrator's own network. The plugin gives
+  // a path, the host builds the URL from the destination the administrator
+  // granted to this plugin (scheme, host and port never come from the plugin)
+  // and adds the API key the administrator typed, which the plugin never
+  // sees. GET and HEAD only; a 3xx is returned as it is, never followed.
+  // Requires the "network.lan" permission. FailedPrecondition when no
+  // destination is granted, when it was revoked, or when the address its
+  // name resolves to has changed since the administrator confirmed it.
+  rpc FetchLan(FetchLanRequest) returns (FetchResponse);
+
+  // Watch history - hands the host a batch of watch records read from another
+  // media server. The host finds the media and the Evey profile itself; a
+  // record of a source user the administrator has not mapped is counted and
+  // dropped. Accepted only while an import the administrator started is
+  // running for this plugin (FailedPrecondition otherwise). Requires the
+  // "history.import" permission.
+  rpc ImportWatchHistory(ImportWatchHistoryRequest) returns (ImportWatchHistoryResponse);
+}
+
+// --- Enums ---
+
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_DEBUG = 1;
+  LOG_LEVEL_INFO = 2;
+  LOG_LEVEL_WARN = 3;
+  LOG_LEVEL_ERROR = 4;
+}
+
+// --- Host -> Plugin messages ---
+
+message InitRequest {
+  string plugin_id = 1;
+  map<string, string> config = 2;
+  string host_version = 3;
+}
+
+message InitResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message ShutdownRequest {
+  string reason = 1;
+}
+
+message ShutdownResponse {}
+
+// Contract rule for this API: only types every language reads the same way
+// (string, int32, double, bool, messages, repeated, map<string, string>).
+// No google.protobuf.Struct, Value, Any or Timestamp, no 64-bit integers:
+// ids are strings, dates are RFC 3339 strings, free payloads are JSON.
+//
+// The fields marked deprecated below are kept and still work: the host fills
+// both forms of what it sends, and reads a plugin's answer from the typed
+// field first, then the *_json field, then the deprecated one. A plugin that
+// sends a deprecated field is logged and flagged on its admin card
+// (see docs/plugins/api-reference.md).
+
+message EventNotification {
+  string event_type = 1;
+  google.protobuf.Struct payload = 2 [deprecated = true];      // use payload_json
+  google.protobuf.Timestamp timestamp = 3 [deprecated = true]; // use occurred_at
+  string source = 4;
+  string payload_json = 5;  // the event's payload, a JSON object ("{}" when empty)
+  string occurred_at = 6;   // RFC 3339, UTC
+}
+
+message EventResponse {
+  bool handled = 1;
+  google.protobuf.Struct result = 2 [deprecated = true]; // use a typed result or result_json
+  // result_json: the answer to an event whose result has no typed field
+  // below, a JSON object. The host refuses a value that is not one.
+  string result_json = 3;
+  // Typed answers: the host reads the one that matches the event it asked.
+  MetadataResult metadata = 4;            // "metadata.request"
+  HistoryUsersResult history_users = 5;   // "history.users"
+  HistoryExportResult history_export = 6; // "history.export"
+}
+
+// MetadataText is one locale's texts for a media item; an empty field is
+// left to the other sources.
+message MetadataText {
+  string locale = 1;   // "fr", "en-US"...
+  string title = 2;
+  string overview = 3;
+  string tagline = 4;
+}
+
+message MetadataResult {
+  repeated MetadataText texts = 1;
+}
+
+message HistoryUser {
+  string id = 1;       // the user's id on the source server
+  string name = 2;
+  // avatar_base64: the user's picture, small (ask the server for about
+  // 96 px), PNG, JPEG, GIF or WebP, base64; at most 32 KiB once decoded, the
+  // host drops a larger one or anything that is not one of those images.
+  // Empty when the user has none.
+  string avatar_base64 = 3;
+  // The user's language settings as the source stores them ("fre", "en",
+  // "pt-BR"); empty when unset. The host normalizes them.
+  string audio_language = 4;
+  string subtitle_language = 5;
+  // subtitle_mode: the source's own name for its subtitle mode ("Always",
+  // "OnlyForced", "None", or Plex's number), shown to the administrator.
+  string subtitle_mode = 6;
+  // Parental limits set on the source: has_parental_limit with
+  // parental_max_age (the highest age rating allowed, 0 = all ages only),
+  // and the tags blocked for the user.
+  bool has_parental_limit = 7;
+  int32 parental_max_age = 8;
+  repeated string blocked_tags = 9;
+  // Libraries: all_libraries, or the libraries the user may see.
+  bool all_libraries = 10;
+  repeated SourceLibrary libraries = 11;
+}
+
+message HistoryUsersResult {
+  repeated HistoryUser users = 1;
+  string error = 2;    // why the source could not be read; users is then empty
+}
+
+message HistoryExportResult {
+  int32 sent = 1;      // records handed to ImportWatchHistory
+  string error = 2;    // why the export stopped
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  bool healthy = 1;
+  string status = 2;
+  map<string, string> details = 3;
+}
+
+message PluginCapability {
+  string name = 1;
+  string description = 2;
+  repeated string event_types = 3;
+}
+
+message GetCapabilitiesRequest {}
+
+message GetCapabilitiesResponse {
+  repeated PluginCapability capabilities = 1;
+  string api_version = 2;
+}
+
+// --- Media messages ---
+
+message MediaItem {
+  string id = 1;
+  string library_id = 2;
+  string parent_id = 3;
+  string type = 4;
+  string title = 5;
+  string overview = 6;
+  int32 year = 7;
+  map<string, string> provider_ids = 8;
+  repeated string genres = 9;
+  string file_path = 10;
+  google.protobuf.Struct extra_fields = 11 [deprecated = true]; // use extra_fields_json
+  string extra_fields_json = 12; // a JSON object
+}
+
+message GetMediaItemRequest {
+  string id = 1;
+}
+
+message ListMediaItemsRequest {
+  string library_id = 1;
+  string type = 2;
+  string parent_id = 3;
+  int32 limit = 4;
+  int32 offset = 5;
+}
+
+message ListMediaItemsResponse {
+  repeated MediaItem items = 1;
+  int32 total = 2;
+}
+
+message SearchMediaRequest {
+  string query = 1;
+  string library_id = 2;
+  string type = 3;
+  int32 limit = 4;
+}
+
+message SearchMediaResponse {
+  repeated MediaItem items = 1;
+  int32 total = 2;
+}
+
+message MediaStream {
+  int32 index = 1;
+  string stream_type = 2;  // video, audio, subtitle
+  string codec = 3;
+  string language = 4;
+  string title = 5;
+  bool default = 6;
+  int32 width = 7;
+  int32 height = 8;
+  int32 bit_depth = 9;
+  int32 channels = 10;
+  int64 bitrate = 11 [deprecated = true]; // use bitrate_bps
+  string hdr_type = 12;
+  int32 bitrate_bps = 13;  // bits per second
+}
+
+message GetMediaStreamsRequest {
+  string media_item_id = 1;
+}
+
+message GetMediaStreamsResponse {
+  repeated MediaStream streams = 1;
+}
+
+message Chapter {
+  string title = 1;
+  double start_seconds = 2;
+  double end_seconds = 3;
+}
+
+message GetChaptersRequest {
+  string media_item_id = 1;
+}
+
+message GetChaptersResponse {
+  repeated Chapter chapters = 1;
+}
+
+message Subtitle {
+  int32 index = 1;
+  string codec = 2;
+  string language = 3;
+  string title = 4;
+  bool default = 5;
+  bool forced = 6;
+  bool external = 7;
+  string path = 8;
+}
+
+message GetSubtitlesRequest {
+  string media_item_id = 1;
+}
+
+message GetSubtitlesResponse {
+  repeated Subtitle subtitles = 1;
+}
+
+// --- Metadata messages ---
+
+message UpdateMetadataRequest {
+  string media_item_id = 1;
+  map<string, string> fields = 2;
+  map<string, string> provider_ids = 3;
+}
+
+message UpdateMetadataResponse {
+  bool success = 1;
+}
+
+// --- User messages ---
+
+message GetUserPreferencesRequest {
+  string user_id = 1;
+  string profile_id = 2;
+}
+
+message GetUserPreferencesResponse {
+  map<string, string> preferences = 1;
+}
+
+// --- Notification messages ---
+
+message SendNotificationRequest {
+  string user_id = 1;
+  string title = 2;
+  string body = 3;
+  string url = 4;
+  string image_url = 5;
+}
+
+message SendNotificationResponse {
+  bool success = 1;
+}
+
+// --- Event messages ---
+
+message EmitEventRequest {
+  string event_type = 1;
+  google.protobuf.Struct payload = 2 [deprecated = true]; // use payload_json
+  string payload_json = 3; // a JSON object; the host refuses a value that is not one
+}
+
+message EmitEventResponse {}
+
+// --- Log messages ---
+
+message LogRequest {
+  LogLevel level = 1;
+  string message = 2;
+  map<string, string> fields = 3;
+}
+
+message LogResponse {}
+
+// --- Config messages ---
+
+message GetConfigRequest {
+  string key = 1;
+}
+
+message GetConfigResponse {
+  string value = 1;
+  bool found = 2;
+}
+
+message SetConfigRequest {
+  string key = 1;
+  string value = 2;
+}
+
+message SetConfigResponse {}
+
+// --- Data store messages ---
+
+message GetDataRequest {
+  string key = 1;
+}
+
+message GetDataResponse {
+  string value = 1;
+  bool found = 2;
+}
+
+message SetDataRequest {
+  string key = 1;
+  string value = 2;
+}
+
+message SetDataResponse {}
+
+message DeleteDataRequest {
+  string key = 1;
+}
+
+message DeleteDataResponse {}
+
+message ListDataKeysRequest {}
+
+message ListDataKeysResponse {
+  repeated string keys = 1;
+}
+
+// --- Network (brokered fetch) messages ---
+
+message FetchRequest {
+  string url = 1;                   // must be http/https and on the plugin's external_fetch allow-list
+  string method = 2;                // GET (default) or HEAD; other methods are rejected
+  map<string, string> headers = 3;  // request headers; the host attaches none of its own credentials
+}
+
+message FetchResponse {
+  int32 status_code = 1;
+  map<string, string> headers = 2;
+  bytes body = 3;                   // capped by the host; truncated flag reports if the cap was hit
+  bool truncated = 4;
+}
+
+message FetchLanRequest {
+  string path = 1;                  // "/path?query", joined to the granted destination; never a full URL
+  string method = 2;                // GET (default) or HEAD
+  map<string, string> headers = 3;  // request headers; forwarding headers and the key's own name are dropped
+  // source_id: which granted server, as the host names it in the
+  // "history.users" / "history.export" payloads; empty works only when the
+  // plugin has exactly one.
+  string source_id = 4;
+}
+
+// --- Watch history import messages ---
+
+// WatchRecord is what one source user did with one movie or one episode.
+message WatchRecord {
+  string source_user_id = 1;          // the user's id on the source server, as listed by "history.users"
+  string kind = 2;                    // "movie" or "episode"
+  map<string, string> ids = 3;        // the item's OWN ids: keys "tmdb", "imdb", "tvdb"
+  map<string, string> show_ids = 4;   // episode only: the SHOW's ids, same keys
+  int32 season = 5;                   // episode only; 0 is the specials season
+  int32 episode = 6;                  // episode only; first episode of the file
+  int32 episode_end = 7;              // episode only; last episode of a multi-episode file, 0 otherwise
+  string title = 8;                   // the movie's title, or the SHOW's title for an episode
+  string original_title = 9;
+  int32 year = 10;                    // the movie's year, or the show's first year; 0 when unknown
+  bool played = 11;
+  int32 position_ms = 12;             // resume position; 0 when none
+  int32 duration_ms = 13;             // 0 when unknown
+  int32 play_count = 14;
+  string last_played_at = 15;         // RFC 3339; empty when the source does not know it
+  string source_item_id = 16;         // the item's id on the source server, for the report
+  // files: the item's files as the source server sees them, the first thing
+  // the host matches on. A film in several versions has several.
+  repeated SourceFile files = 17;
+  // favorite: the user marked the item a favorite on the source. A record
+  // may carry only this (or a rating), unplayed.
+  bool favorite = 18;
+  // rating: the user's own opinion, folded to Evey's: 1 likes, -1 dislikes,
+  // 0 none. A plugin maps only an explicit opinion (see the plugin's docs).
+  int32 rating = 19;
+}
+
+// SourcePlaylist is one playlist of a source user. Its items name media
+// like WatchRecord does (kind, ids, titles, files); their watch fields are
+// ignored. Items keep the playlist's order.
+message SourcePlaylist {
+  string source_user_id = 1;
+  string id = 2;                      // the playlist's id on the source
+  string name = 3;
+  repeated WatchRecord items = 4;     // at most 2000
+}
+
+// SourceLibrary is a library of the source server: its name and the root
+// paths of its folders as the source sees them.
+message SourceLibrary {
+  string name = 1;
+  repeated string paths = 2;
+}
+
+// SourceFile is one file of a source item. Absolute paths differ between
+// servers (each mounts the media its own way), so the host compares the
+// path relative to the root of the source library, then the file name and
+// its size.
+message SourceFile {
+  string path = 1;                    // absolute, as the source server sees it
+  string library_relative_path = 2;   // relative to the root of its source library, "/" separated; empty when unknown
+  double size_bytes = 3;              // 0 when unknown; exact up to 2^53
+}
+
+message ImportWatchHistoryRequest {
+  repeated WatchRecord records = 1;   // at most 500 per call
+  repeated SourcePlaylist playlists = 2; // at most 50 per call
+  // source_id: the source of the import the host asked ("history.export"
+  // payload); records for another source are refused.
+  string source_id = 3;
+}
+
+message ImportWatchHistoryResponse {
+  int32 imported = 1;       // records written to a profile's watch state
+  int32 unmatched = 2;      // records whose media is not in the libraries
+  int32 skipped_user = 3;   // records of a source user that is not mapped
+  int32 ignored = 4;        // records with nothing worth keeping (unplayed, under a minute in)
+}
+
+// --- Static analysis (returned by host on install) ---
+
+enum AnalysisSeverity {
+  ANALYSIS_SEVERITY_UNSPECIFIED = 0;
+  ANALYSIS_SEVERITY_INFO = 1;
+  ANALYSIS_SEVERITY_WARNING = 2;
+  ANALYSIS_SEVERITY_CRITICAL = 3;
+}
+
+message AnalysisFinding {
+  AnalysisSeverity severity = 1;
+  string category = 2;   // e.g. "shell_exec", "network", "obfuscation", "filesystem"
+  string file = 3;
+  int32 line = 4;
+  string pattern = 5;    // matched pattern
+  string description = 6;
+}
+
+message PluginAnalysisReport {
+  repeated AnalysisFinding findings = 1;
+  int32 total_files_scanned = 2;
+  bool safe = 3;  // false if any CRITICAL finding
+}

@@ -1,0 +1,14 @@
+{
+  "name": "evey-plugin-switcher",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.js tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.4",
+    "@grpc/proto-loader": "^0.8.1"
+  },
+  "comment": "No frontend and no build step: main.js wires the host, lib/ holds the logic. Only @grpc ships in node_modules.",
+  "license": "MIT"
+}
