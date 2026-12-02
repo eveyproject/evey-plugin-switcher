@@ -13,3 +13,19 @@ entrypoint: node main.js
 permissions:
   - network.lan
   - history.import
+# The only calls Switcher makes on the granted servers: Evey refuses any
+# other, the key it adds opens the whole server.
+lan_routes:
+  # Jellyfin
+  - GET /System/Info/Public
+  - GET /Users
+  - GET /Items
+  - GET /Library/VirtualFolders
+  - GET /Playlists
+  # Plex
+  - GET /identity
+  - GET /accounts
+  - GET /library/sections
+  - GET /playlists
+  - GET /status/sessions/history/all
+  - GET /photo/:/transcode
